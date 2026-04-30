@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  * { margin: 0; padding: 0; cursor: none; }
+  html, body { overflow: hidden; background: transparent; width: 100%; height: 100%; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  PHYSICS SETTINGS — MAGIC WAND (stiff rod, not floppy whip)
+// ═════════════════════════════════════════════════════════════════════════════
+const P = {
+  // Wand structure
+  segments:       12,     // fewer segments for stiffer wand
+  segmentLength:  28,     // base length of each segment (px)
+  taper:          0.88,   // wand is nearly uniform (slight taper)
+
+  // Physics — much stiffer than whip
+  gravity:        1.0,
+  dropGravity:    0.90,
+  damping:        0.94,
+  constraintIters: 35,    // more iterations = stiffer
+  maxStretchRatio: 1.08,  // very limited stretch
+
+  // Dynamic handle aim
+  baseTargetAngle: -1.12,
+  handleAimByMouseX: 0.35,
+  handleAimByMouseY: 0.18,
+  handleAimClamp:    1.8,
+  handleSpring:      0.75,
+  handleAngularDamping: 0.08,
+  basePoseSegments: 4,
+  basePoseStiffStart: 0.95,
+  basePoseStiffEnd:   0.90,
+
+  // Bend limits — wand barely bends
+  handleMaxBendDeg: 4,
+  tipMaxBendDeg:    12,
+  bendRigidityStart: 0.95,
+  bendRigidityEnd:   0.88,
+
+  // Screen-edge slap
+  wallBounce:      0.35,
+  wallFriction:    0.82,
+
+  // Crack detection
+  crackSpeed:     280,
+  crackCooldownMs: 200,
+  firstCrackGraceMs: 300,
+
+  // Visuals — wand rendering
+  wandWidth:       10,
+  outlineWidth:    3,
+  wandColor:       '#FF9933',
+  wandStripe:      '#FFB366',
+  starOuterRadius: 22,
+  starInnerRadius: 8,
+  starColor:       '#FFD700',
+  starOutline:     '#000000',
+  bgAlpha:         0.011,
+
+  // Initial arc shape
+  arcWidth:        200,
+  arcHeight:       150,
+
+  // Particles
+  glitterCount:    25,    // ambient glitter particles
+  starParticleCount: 8,   // star particles on crack
+  sparkleBurstCount: 30,  // burst particles on crack
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+resize();
+window.addEventListener('resize', resize);
+
+let mouseX = 0, mouseY = 0;
+let prevMouseX = 0, prevMouseY = 0;
+let wand = null;
+let dropping = false;
+let lastCrackTime = 0;
+let wandSpawnTime = 0;
+let handleAngle = P.baseTargetAngle;
+let handleAngVel = 0;
+
+// Particle arrays
+let particles = [];
+
+const WHIP_CRACK_SOUNDS = ['sounds/A.mp3', 'sounds/B.mp3', 'sounds/C.mp3', 'sounds/D.mp3', 'sounds/E.mp3'];
+
+document.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; });
+document.addEventListener('mousedown', () => {
+  if (wand && !dropping) dropping = true;
+});
+
+// ── Star drawing helper ─────────────────────────────────────────────────────
+function drawStar(ctx, cx, cy, spikes, outerR, innerR, rotation) {
+  const points = [];
+  let rot = rotation || -Math.PI / 2;
+  const step = Math.PI / spikes;
+
+  for (let i = 0; i < spikes * 2; i++) {
+    const r = i % 2 === 0 ? outerR : innerR;
+    points.push({
+      x: cx + Math.cos(rot) * r,
+      y: cy + Math.sin(rot) * r
+    });
+    rot += step;
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) {
+    ctx.lineTo(points[i].x, points[i].y);
+  }
+  ctx.closePath();
+}
+
+// ── Particle classes ────────────────────────────────────────────────────────
+class Glitter {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    this.size = Math.random() * 3 + 1;
+    this.alpha = Math.random() * 0.6 + 0.2;
+    this.twinkleSpeed = Math.random() * 0.05 + 0.02;
+    this.twinkleOffset = Math.random() * Math.PI * 2;
+    this.vx = (Math.random() - 0.5) * 0.5;
+    this.vy = (Math.random() - 0.5) * 0.5 - 0.3;
+    this.life = 1;
+    this.decay = Math.random() * 0.003 + 0.002;
+  }
+
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+    this.life -= this.decay;
+    return this.life > 0;
+  }
+
+  draw(ctx) {
+    const twinkle = Math.sin(Date.now() * this.twinkleSpeed + this.twinkleOffset) * 0.3 + 0.7;
+    const a = this.alpha * twinkle * this.life;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#FFE4B5';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+class StarParticle {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    const angle = Math.random() * Math.PI * 2;
+    const speed = Math.random() * 4 + 2;
+    this.vx = Math.cos(angle) * speed;
+    this.vy = Math.sin(angle) * speed - 2;
+    this.size = Math.random() * 8 + 4;
+    this.rotation = Math.random() * Math.PI * 2;
+    this.rotSpeed = (Math.random() - 0.5) * 0.2;
+    this.life = 1;
+    this.decay = Math.random() * 0.015 + 0.01;
+    this.color = Math.random() > 0.5 ? '#FFD700' : '#FFF8DC';
+  }
+
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+    this.vy += 0.05; // slight gravity
+    this.rotation += this.rotSpeed;
+    this.life -= this.decay;
+    return this.life > 0;
+  }
+
+  draw(ctx) {
+    ctx.save();
+    ctx.globalAlpha = this.life;
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.rotation);
+    ctx.fillStyle = this.color;
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    drawStar(ctx, 0, 0, 5, this.size, this.size * 0.4, 0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+class Sparkle {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    const angle = Math.random() * Math.PI * 2;
+    const speed = Math.random() * 6 + 3;
+    this.vx = Math.cos(angle) * speed;
+    this.vy = Math.sin(angle) * speed;
+    this.size = Math.random() * 4 + 2;
+    this.life = 1;
+    this.decay = Math.random() * 0.02 + 0.015;
+    this.color = ['#FFD700', '#FFA500', '#FFF', '#FFE4B5', '#FF69B4'][Math.floor(Math.random() * 5)];
+  }
+
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+    this.vx *= 0.98;
+    this.vy *= 0.98;
+    this.life -= this.decay;
+    return this.life > 0;
+  }
+
+  draw(ctx) {
+    ctx.save();
+    ctx.globalAlpha = this.life;
+    ctx.fillStyle = this.color;
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = this.color;
+    ctx.beginPath();
+    // Four-point sparkle
+    const s = this.size;
+    ctx.moveTo(this.x, this.y - s);
+    ctx.lineTo(this.x + s * 0.3, this.y);
+    ctx.lineTo(this.x, this.y + s);
+    ctx.lineTo(this.x - s * 0.3, this.y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function emitGlitterAlongWand() {
+  if (!wand || wand.length < 2) return;
+  // Emit glitter along the wand body
+  for (let i = 0; i < 2; i++) {
+    const t = Math.random();
+    const idx = Math.floor(t * (wand.length - 1));
+    const p1 = wand[idx];
+    const p2 = wand[idx + 1];
+    const x = p1.x + (p2.x - p1.x) * (t * (wand.length - 1) - idx);
+    const y = p1.y + (p2.y - p1.y) * (t * (wand.length - 1) - idx);
+    particles.push(new Glitter(x + (Math.random() - 0.5) * 20, y + (Math.random() - 0.5) * 20));
+  }
+}
+
+function emitStarBurst(x, y) {
+  for (let i = 0; i < P.starParticleCount; i++) {
+    particles.push(new StarParticle(x, y));
+  }
+}
+
+function emitSparkleBurst(x, y) {
+  for (let i = 0; i < P.sparkleBurstCount; i++) {
+    particles.push(new Sparkle(x, y));
+  }
+}
+
+// ── Wand creation ───────────────────────────────────────────────────────────
+function spawnWand(mx, my) {
+  dropping = false;
+  lastCrackTime = 0;
+  wandSpawnTime = Date.now();
+  particles = [];
+  const pts = [];
+  for (let i = 0; i < P.segments; i++) {
+    const t = i / (P.segments - 1);
+    const x = mx + t * P.arcWidth;
+    const y = my - Math.sin(t * Math.PI * 0.75) * P.arcHeight;
+    pts.push({ x, y, px: x, py: y });
+  }
+  return pts;
+}
+
+function segLen(i) {
+  const t = i / (P.segments - 1);
+  return P.segmentLength * (1 - t * (1 - P.taper));
+}
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function catmullPoint(pts, i) {
+  const n = pts.length;
+  if (n === 0) return { x: 0, y: 0 };
+  if (i < 0) {
+    if (n >= 2) return { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y };
+    return { x: pts[0].x, y: pts[0].y };
+  }
+  if (i >= n) {
+    if (n >= 2) {
+      const a = pts[n - 2], b = pts[n - 1];
+      return { x: 2 * b.x - a.x, y: 2 * b.y - a.y };
+    }
+    return { x: pts[n - 1].x, y: pts[n - 1].y };
+  }
+  return pts[i];
+}
+
+function wandSegmentBezier(pts, i) {
+  const p0 = catmullPoint(pts, i - 1);
+  const p1 = pts[i];
+  const p2 = pts[i + 1];
+  const p3 = catmullPoint(pts, i + 2);
+  return {
+    cp1x: p1.x + (p2.x - p0.x) / 6,
+    cp1y: p1.y + (p2.y - p0.y) / 6,
+    cp2x: p2.x - (p3.x - p1.x) / 6,
+    cp2y: p2.y - (p3.y - p1.y) / 6,
+    x2: p2.x,
+    y2: p2.y,
+  };
+}
+
+const wrapPi = a => {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+};
+
+function playCrackSound() {
+  if (!WHIP_CRACK_SOUNDS.length) return;
+  const src = WHIP_CRACK_SOUNDS[Math.floor(Math.random() * WHIP_CRACK_SOUNDS.length)];
+  const a = new Audio(src);
+  a.play().catch(() => {});
+}
+
+function updateHandleAim() {
+  if (dropping) return;
+  const mvx = mouseX - prevMouseX;
+  const mvy = mouseY - prevMouseY;
+  const delta = clamp(
+    mvx * P.handleAimByMouseX + mvy * P.handleAimByMouseY,
+    -P.handleAimClamp,
+    P.handleAimClamp
+  );
+  const target = P.baseTargetAngle + delta;
+  const err = wrapPi(target - handleAngle);
+  handleAngVel += err * P.handleSpring;
+  handleAngVel *= P.handleAngularDamping;
+  handleAngle = wrapPi(handleAngle + handleAngVel);
+}
+
+function applyBasePose() {
+  if (!wand || dropping) return;
+  const dx = Math.cos(handleAngle);
+  const dy = Math.sin(handleAngle);
+  const guided = Math.min(P.basePoseSegments, wand.length - 1);
+  for (let i = 1; i <= guided; i++) {
+    const t = (i - 1) / Math.max(guided - 1, 1);
+    const stiff = lerp(P.basePoseStiffStart, P.basePoseStiffEnd, t);
+    const prev = wand[i - 1];
+    const p = wand[i];
+    const targetLen = segLen(i - 1);
+    const tx = prev.x + dx * targetLen;
+    const ty = prev.y + dy * targetLen;
+    p.x = lerp(p.x, tx, stiff);
+    p.y = lerp(p.y, ty, stiff);
+  }
+}
+
+function applyBendLimits() {
+  if (!wand || wand.length < 3) return;
+  for (let i = 1; i < wand.length - 1; i++) {
+    const a = wand[i - 1];
+    const b = wand[i];
+    const c = wand[i + 1];
+
+    const v1x = a.x - b.x;
+    const v1y = a.y - b.y;
+    const v2x = c.x - b.x;
+    const v2y = c.y - b.y;
+    const l1 = Math.hypot(v1x, v1y) || 0.0001;
+    const l2 = Math.hypot(v2x, v2y) || 0.0001;
+    const n1x = v1x / l1, n1y = v1y / l1;
+    const n2x = v2x / l2, n2y = v2y / l2;
+
+    const dot = clamp(n1x * n2x + n1y * n2y, -1, 1);
+    const angle = Math.acos(dot);
+    const t = i / (wand.length - 2);
+    const maxBend = lerp(P.handleMaxBendDeg, P.tipMaxBendDeg, t) * Math.PI / 180;
+    const bend = Math.PI - angle;
+    if (bend <= maxBend) continue;
+
+    const cross = n1x * n2y - n1y * n2x;
+    const sign = cross >= 0 ? 1 : -1;
+    const targetAngle = Math.PI - maxBend;
+    const targetA = Math.atan2(n1y, n1x) + sign * targetAngle;
+    const tx = b.x + Math.cos(targetA) * l2;
+    const ty = b.y + Math.sin(targetA) * l2;
+    const rigidity = lerp(P.bendRigidityStart, P.bendRigidityEnd, t);
+
+    c.x = lerp(c.x, tx, rigidity);
+    c.y = lerp(c.y, ty, rigidity);
+  }
+}
+
+function capSegmentStretch() {
+  if (!wand || wand.length < 2) return;
+  for (let i = 0; i < wand.length - 1; i++) {
+    const a = wand[i];
+    const b = wand[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 0.0001;
+    const maxLen = segLen(i) * P.maxStretchRatio;
+    if (dist <= maxLen) continue;
+    const k = maxLen / dist;
+    b.x = a.x + dx * k;
+    b.y = a.y + dy * k;
+  }
+}
+
+function applyWallCollisions() {
+  if (!wand || dropping) return;
+  const start = 1;
+  for (let i = start; i < wand.length; i++) {
+    const p = wand[i];
+    let vx = p.x - p.px;
+    let vy = p.y - p.py;
+    let hit = false;
+
+    if (p.x < 0) {
+      p.x = 0;
+      if (vx < 0) vx = -vx * P.wallBounce;
+      vy *= P.wallFriction;
+      hit = true;
+    } else if (p.x > W) {
+      p.x = W;
+      if (vx > 0) vx = -vx * P.wallBounce;
+      vy *= P.wallFriction;
+      hit = true;
+    }
+
+    if (p.y < 0) {
+      p.y = 0;
+      if (vy < 0) vy = -vy * P.wallBounce;
+      vx *= P.wallFriction;
+      hit = true;
+    } else if (p.y > H) {
+      p.y = H;
+      if (vy > 0) vy = -vy * P.wallBounce;
+      vx *= P.wallFriction;
+      hit = true;
+    }
+
+    if (hit) {
+      p.px = p.x - vx;
+      p.py = p.y - vy;
+    }
+  }
+}
+
+// ── Physics step ────────────────────────────────────────────────────────────
+function update() {
+  if (!wand) return;
+
+  const g = dropping ? P.dropGravity : P.gravity;
+  updateHandleAim();
+
+  // Emit ambient glitter
+  if (!dropping && Math.random() < 0.3) {
+    emitGlitterAlongWand();
+  }
+
+  const start = dropping ? 0 : 1;
+  for (let i = start; i < wand.length; i++) {
+    const p = wand[i];
+    const vx = (p.x - p.px) * P.damping;
+    const vy = (p.y - p.py) * P.damping;
+    p.px = p.x;
+    p.py = p.y;
+    p.x += vx;
+    p.y += vy + g;
+  }
+
+  if (!dropping) {
+    wand[0].x = mouseX;
+    wand[0].y = mouseY;
+    wand[0].px = mouseX;
+    wand[0].py = mouseY;
+  }
+
+  capSegmentStretch();
+  applyWallCollisions();
+  applyBasePose();
+
+  for (let iter = 0; iter < P.constraintIters; iter++) {
+    for (let i = 0; i < wand.length - 1; i++) {
+      const a = wand[i], b = wand[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 0.0001;
+      const target = segLen(i);
+      const diff = (dist - target) / dist * 0.5;
+      const ox = dx * diff, oy = dy * diff;
+      if (i === 0 && !dropping) {
+        b.x -= ox * 2;
+        b.y -= oy * 2;
+      } else {
+        a.x += ox; a.y += oy;
+        b.x -= ox; b.y -= oy;
+      }
+    }
+    applyBendLimits();
+    if (!dropping) applyBasePose();
+    capSegmentStretch();
+    applyWallCollisions();
+  }
+
+  // Tip velocity for crack detection
+  const tip = wand[wand.length - 1];
+  const tipVel = Math.hypot(tip.x - tip.px, tip.y - tip.py);
+
+  if (!dropping && tipVel > P.crackSpeed) {
+    const now = Date.now();
+    if (now - wandSpawnTime >= P.firstCrackGraceMs && now - lastCrackTime > P.crackCooldownMs) {
+      lastCrackTime = now;
+      playCrackSound();
+      window.bridge.whipCrack();
+      // Emit sparkle burst at tip
+      emitSparkleBurst(tip.x, tip.y);
+      emitStarBurst(tip.x, tip.y);
+    }
+  }
+
+  // Update particles
+  particles = particles.filter(p => p.update());
+
+  if (dropping && wand.every(p => p.y > H + 60)) {
+    wand = null;
+    dropping = false;
+    particles = [];
+    window.bridge.hideOverlay();
+  }
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+}
+
+// ── Rendering ───────────────────────────────────────────────────────────────
+function drawWandBody() {
+  if (!wand || wand.length < 2) return;
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Black outline (thicker)
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = P.wandWidth + P.outlineWidth * 2;
+  ctx.beginPath();
+  ctx.moveTo(wand[0].x, wand[0].y);
+  for (let i = 0; i < wand.length - 1; i++) {
+    const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = wandSegmentBezier(wand, i);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+  }
+  ctx.stroke();
+
+  // Orange fill
+  ctx.strokeStyle = P.wandColor;
+  ctx.lineWidth = P.wandWidth;
+  ctx.beginPath();
+  ctx.moveTo(wand[0].x, wand[0].y);
+  for (let i = 0; i < wand.length - 1; i++) {
+    const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = wandSegmentBezier(wand, i);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+  }
+  ctx.stroke();
+
+  // Stripe pattern
+  ctx.strokeStyle = P.wandStripe;
+  ctx.lineWidth = P.wandWidth * 0.35;
+  const stripeCount = Math.floor(wand.length / 3);
+  for (let i = 0; i < stripeCount; i++) {
+    const idx = Math.floor((i + 0.5) / stripeCount * (wand.length - 1));
+    if (idx >= wand.length - 1) continue;
+    const { cp1x, cp1y, cp2x, cp2y, x2, y2 } = wandSegmentBezier(wand, idx);
+    // Draw short segment as stripe
+    const midT = 0.5;
+    const mx = Math.pow(1-midT,3)*wand[idx].x + 3*Math.pow(1-midT,2)*midT*cp1x + 3*(1-midT)*Math.pow(midT,2)*cp2x + Math.pow(midT,3)*x2;
+    const my = Math.pow(1-midT,3)*wand[idx].y + 3*Math.pow(1-midT,2)*midT*cp1y + 3*(1-midT)*Math.pow(midT,2)*cp2y + Math.pow(midT,3)*y2;
+    const segDx = x2 - wand[idx].x;
+    const segDy = y2 - wand[idx].y;
+    const segLen = Math.hypot(segDx, segDy) || 1;
+    const perpX = -segDy / segLen;
+    const perpY = segDx / segLen;
+    const stripeHalf = P.wandWidth * 0.17;
+    ctx.beginPath();
+    ctx.moveTo(mx + perpX * stripeHalf, my + perpY * stripeHalf);
+    ctx.lineTo(mx - perpX * stripeHalf, my - perpY * stripeHalf);
+    ctx.stroke();
+  }
+}
+
+function drawStarAtTip() {
+  if (!wand || wand.length < 2) return;
+  const tip = wand[wand.length - 1];
+  const prev = wand[wand.length - 2];
+  const angle = Math.atan2(tip.y - prev.y, tip.x - prev.x);
+
+  ctx.save();
+  ctx.translate(tip.x, tip.y);
+  ctx.rotate(angle + Math.PI / 2);
+
+  // Black outline
+  ctx.fillStyle = P.starOutline;
+  drawStar(ctx, 0, 0, 5, P.starOuterRadius + P.outlineWidth, P.starInnerRadius + P.outlineWidth, 0);
+  ctx.fill();
+
+  // Yellow fill
+  ctx.fillStyle = P.starColor;
+  drawStar(ctx, 0, 0, 5, P.starOuterRadius, P.starInnerRadius, 0);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    p.draw(ctx);
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.fillStyle = `rgba(0,0,0,${P.bgAlpha})`;
+  ctx.fillRect(0, 0, W, H);
+
+  if (!wand) return;
+
+  drawWandBody();
+  drawStarAtTip();
+  drawParticles();
+}
+
+// ── Main loop ───────────────────────────────────────────────────────────────
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+// ── IPC from main process ──────────────────────────────────────────────────
+window.bridge.onSpawnWand(() => {
+  wand = spawnWand(mouseX || W / 2, mouseY || H / 2);
+  dropping = false;
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+  handleAngle = P.baseTargetAngle;
+  handleAngVel = 0;
+  particles = [];
+});
+
+window.bridge.onDropWand(() => {
+  if (wand && !dropping) dropping = true;
+});
+
+</script>
+</body>
+</html>
